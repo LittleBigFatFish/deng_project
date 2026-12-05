@@ -23,6 +23,7 @@ import requests
 
 from pipeline.config import HTTP_TIMEOUT_S, SOURCES
 from pipeline.load_raw import to_column_name
+from pipeline.validate import validate_bytes
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +83,18 @@ def extract_to_gcs(source: str, run_date: str) -> dict:
     result = {"source": source, "uri": landing_uri, "load_uri": load_uri, "sha256": sha256, "bytes": len(data)}
     log.info("Extracted %s", result)
     return result
+
+
+def read_object(uri: str) -> bytes:
+    from google.cloud import storage
+
+    client = storage.Client(project=os.environ.get("GCP_PROJECT_ID"))
+    return storage.Blob.from_string(uri, client=client).download_as_bytes()
+
+
+def validate_gcs(source: str, uri: str) -> dict:
+    """Cloud step 2: the same checks as the local pipeline, on the landing object in GCS."""
+    return validate_bytes(source, read_object(uri))
 
 
 if __name__ == "__main__":  # manual use: python -m pipeline.gcs flights 2026-12-05
