@@ -20,3 +20,17 @@ logs/
 .idea/
 .vscode/
 docker-compose.override.yml
+
+# terraform (state can contain sensitive values; tfvars holds project-specific values)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+
+# GCP service-account keys
+secrets/
+
+# local working files (course PDF, assistant config)
+*.pdf
+.claude/
