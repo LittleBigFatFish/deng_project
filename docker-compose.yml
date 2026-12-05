@@ -1,4 +1,5 @@
-# Local stack for the midterm: PostgreSQL + Airflow on one shared Docker network.
+# PostgreSQL + Airflow on one shared Docker network. Postgres is the local dev/test
+# warehouse; the cloud DAG writes to GCS + BigQuery using the key in ./secrets.
 # Start with:  docker compose up -d
 name: deng
 
@@ -13,6 +14,11 @@ x-airflow-common: &airflow-common
     DENG_DB_PASSWORD: ${DENG_DB_PASSWORD}
     DENG_LANDING_DIR: /opt/airflow/landing
     PYTHONPATH: /opt/airflow
+    # cloud path (flights_pipeline_gcp); values come from .env, see terraform outputs
+    GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+    GCS_BUCKET: ${GCS_BUCKET:-}
+    BQ_LOCATION: ${BQ_LOCATION:-europe-west6}
+    GOOGLE_APPLICATION_CREDENTIALS: /opt/airflow/secrets/sa.json
     # Airflow's own settings (metadata lives in a separate "airflow" database)
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@postgres:5432/airflow
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -23,6 +29,7 @@ x-airflow-common: &airflow-common
     - ./dags:/opt/airflow/dags:ro
     - ./pipeline:/opt/airflow/pipeline:ro
     - ./sql:/opt/airflow/sql:ro
+    - ./secrets:/opt/airflow/secrets:ro   # service-account key (gitignored)
     - landing:/opt/airflow/landing
   networks: [deng]
 
