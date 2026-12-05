@@ -44,13 +44,14 @@ def fetch(url: str) -> bytes:
 def json_table_to_ndjson(data: bytes) -> bytes:
     """{"headers": [...], "rows": [[...]]} -> one JSON object per line.
 
-    Values become strings and missing values become "" - exactly what the Postgres
-    raw load writes - so the same staging SQL gives the same results in both warehouses.
+    Values become strings; missing AND empty values become null. That is what the
+    Postgres raw load ends up with (COPY ... CSV reads an empty field as NULL), so the
+    same staging SQL gives the same results in both warehouses.
     """
     table = json.loads(data)
     keys = [to_column_name(h) for h in table["headers"]]
     lines = (
-        json.dumps(dict(zip(keys, ("" if v is None else str(v) for v in row))), ensure_ascii=False)
+        json.dumps(dict(zip(keys, (None if v is None or v == "" else str(v) for v in row))), ensure_ascii=False)
         for row in table["rows"]
     )
     return ("\n".join(lines) + "\n").encode("utf-8")

@@ -24,12 +24,12 @@ class JsonTableToNdjsonTest(unittest.TestCase):
             {"id": "2", "aircraft_tail_num": "N212JE", "dep_code": "TEB"},
         ])
 
-    def test_missing_values_become_empty_strings_like_the_postgres_load(self):
-        source = {"headers": ["Flight_No.", "Known"], "rows": [[None, "Yes"]]}
+    def test_missing_and_empty_values_become_null_like_the_postgres_load(self):
+        source = {"headers": ["Flight_No.", "Comment", "Known"], "rows": [[None, "", "Yes"]]}
 
         rows = ndjson_rows(json_table_to_ndjson(json.dumps(source).encode()))
 
-        self.assertEqual(rows, [{"flight_no": "", "known": "Yes"}])
+        self.assertEqual(rows, [{"flight_no": None, "comment": None, "known": "Yes"}])
 
     def test_non_ascii_names_survive_unchanged(self):
         source = {"headers": ["First Last"], "rows": [["Zoë Ñúñez"]]}
