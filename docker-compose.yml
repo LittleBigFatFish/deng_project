@@ -29,6 +29,7 @@ x-airflow-common: &airflow-common
     - ./dags:/opt/airflow/dags:ro
     - ./pipeline:/opt/airflow/pipeline:ro
     - ./sql:/opt/airflow/sql:ro
+    - ./tests:/opt/airflow/tests:ro
     - ./secrets:/opt/airflow/secrets:ro   # service-account key (gitignored)
     - landing:/opt/airflow/landing
   networks: [deng]
