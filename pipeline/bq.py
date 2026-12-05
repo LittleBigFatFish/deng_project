@@ -17,7 +17,7 @@ across a load job and a query like Postgres has):
 import logging
 import os
 
-from pipeline.config import SOURCES
+from pipeline.config import SOURCES, SQL_BQ_DIR
 
 log = logging.getLogger(__name__)
 
@@ -122,3 +122,21 @@ def load_raw(source: str, load_uri: str, columns: list[str], sha256: str, run_id
     write_log(client, source, run_id, load_uri, sha256, "loaded", rows)
     log.info("Loaded %d rows into %s", rows, table)
     return {"source": source, "status": "loaded", "rows": rows}
+
+
+def run_layer(layer: str) -> list[str]:
+    """Cloud step 4: build a warehouse layer by running its SQL files in name order.
+
+    Unlike Postgres there is no transaction around the whole layer. Every file is one
+    CREATE OR REPLACE TABLE statement, which is atomic per table, and every table is
+    rebuilt from scratch - so a failed run leaves complete (old or new) tables, and
+    rerunning the layer is always safe.
+    """
+    files = sorted((SQL_BQ_DIR / layer).glob("*.sql"))
+    if not files:
+        raise FileNotFoundError(f"no SQL files in {SQL_BQ_DIR / layer}")
+    client = get_client()
+    for f in files:
+        log.info("Running %s", f.name)
+        client.query(f.read_text(encoding="utf-8")).result()
+    return [f.name for f in files]

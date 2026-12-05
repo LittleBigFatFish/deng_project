@@ -7,6 +7,8 @@ LANDING_DIR = Path(os.environ.get("DENG_LANDING_DIR", "./landing"))
 
 # SQL files for the transformation layers (mounted into the Airflow container).
 SQL_DIR = Path(os.environ.get("DENG_SQL_DIR", Path(__file__).resolve().parent.parent / "sql"))
+# Same layers, translated to BigQuery syntax (cloud pipeline).
+SQL_BQ_DIR = Path(os.environ.get("DENG_SQL_BQ_DIR", Path(__file__).resolve().parent.parent / "sql_bq"))
 
 HTTP_TIMEOUT_S = 60
 
