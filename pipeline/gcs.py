@@ -23,7 +23,7 @@ import requests
 
 from pipeline.config import HTTP_TIMEOUT_S, SOURCES
 from pipeline.load_raw import to_column_name
-from pipeline.validate import validate_bytes
+from pipeline.validate import read_header_and_count, validate_bytes
 
 log = logging.getLogger(__name__)
 
@@ -80,7 +80,11 @@ def extract_to_gcs(source: str, run_date: str) -> dict:
     else:
         load_uri = landing_uri  # CSV is already load-ready
 
-    result = {"source": source, "uri": landing_uri, "load_uri": load_uri, "sha256": sha256, "bytes": len(data)}
+    header, _ = read_header_and_count(source, data)
+    result = {
+        "source": source, "uri": landing_uri, "load_uri": load_uri, "sha256": sha256, "bytes": len(data),
+        "columns": [to_column_name(h) for h in header],  # BigQuery load schema (all STRING)
+    }
     log.info("Extracted %s", result)
     return result
 
