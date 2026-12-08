@@ -8,7 +8,87 @@
 | `docs: document cloud pipeline acceptance and submission` | Follow the setup and verification below and record results for the exact commit tested. |
 | `docs: describe the final cloud architecture and warehouse` | Compare the diagram, table grains and physical design with the code and verification queries. |
 
-Baseline: `071a4d4` includes the BigQuery quality checks. Each commit can be inspected with `git show <hash>`. Cloud acceptance is pending until the checks below have been run. Record the Git hash, Airflow run IDs, expected and observed results, and any relevant log excerpts.
+## Evidence recorded on 8 December 2026
+
+**Candidate before this evidence update:** `70ebb56f6726d89c4a0c7eb743bf9794b0483552`
+on `final/cloud-delivery`. The working tree was clean. GitHub advertised only
+`main` at `071a4d4750d564a7773b26a3a6d6d1e481c06cc5` and tag `v0.2-midterm`.
+The candidate contains Aleksandrs Unterkirhers's infrastructure, GCS ingestion, raw
+loads and BigQuery SQL through `6ac3c6a`. No separate T8 branch was visible locally
+or in the advertised GitHub refs. Confirm any unpublished work with Aleks before choosing the submission commit.
+
+**Runtime and provenance:** Airflow used `apache/airflow:2.10.5-python3.11`, with
+bind mounts for DAGs, pipeline modules and BigQuery SQL. The current DAG and all
+pipeline Python file hashes in the container matched the clean checkout.
+The checkout reflog places the final candidate before the runs below. The trigger
+transcript showed `main`, and historical task logs contain no commit stamp.
+The observed runs therefore establish cloud behaviour but do not certify which Git
+commit supplied every file at execution time. Confirm exact provenance with a
+run from the clean candidate after coordinating shared writes, or use a dedicated deployment.
+
+**Airflow runs:** The metadata database showed nine successful tasks in each run:
+`extract_airports`, `validate_airports`, `load_raw_airports`, `extract_flights`,
+`validate_flights`, `load_raw_flights`, `build_staging`, `build_mart`, and
+`quality_checks`.
+
+| Full run ID (timestamp is the logical time, UTC) | Actual start (UTC, 8 December) | DAG status |
+|---|---|---|
+| `manual__2026-12-08T20:57:03+00:00` | 21:04:17 | success |
+| `manual__2026-12-08T21:04:54.243750+00:00` | 21:04:55 | success |
+| `scheduled__2026-11-29T00:00:00+00:00` | 21:05:47 | success |
+
+The first run's `quality_checks` log recorded all eleven results:
+
+```text
+PASS raw.flights row count is plausible                         5001 [4500..6000]
+PASS every raw flight record reached the fact table                0 [0..0]
+PASS no duplicate record ids in the fact table                     0 [0..0]
+PASS no fact rows without a flight date                            0 [0..0]
+PASS flight dates within the documented period 1990-2020            0 [0..0]
+PASS airport resolution rate >= 99 % of code references        99.83 [99..100]
+PASS every resolved airport exists in dim_airport                   0 [0..0]
+PASS every fact row has an aircraft                                0 [0..0]
+PASS route aggregate adds up to the fact table                     0 [0..0]
+PASS no duplicate record ids in staging.flight_passengers           0 [0..0]
+PASS no fact rows without a leg key                                0 [0..0]
+```
+
+Both manual runs logged the following GCS URIs. Object metadata confirmed they
+currently exist at these paths. The scheduled run has the corresponding objects
+under logical date `2026-11-29`.
+
+- `gs://deng-hs26-team12-lake/landing/airports/2026-12-08/airports.csv` (12,778,106 bytes)
+- `gs://deng-hs26-team12-lake/landing/flights/2026-12-08/flights.json` (1,334,325 bytes)
+- `gs://deng-hs26-team12-lake/raw/flights/2026-12-08/flights.ndjson` (2,848,718 bytes)
+
+**Hash rerun:** BigQuery in `deng-hs26-team12` (`europe-west6`) returned the following.
+The hashes below are abbreviated. Equality was checked on the full SHA-256 values.
+
+| Run | Source | Status | SHA-256 prefix | Previous loaded run | Same hash |
+|---|---|---|---|---|---|
+| First manual | flights | skipped_unchanged | `10fd0806e141` | `manual_t6_prep` | Yes |
+| First manual | airports | loaded | `5e88283473ea` | `manual_t5_1` (hash `feee91e90bda…`) | No |
+| Manual rerun | flights | skipped_unchanged | `10fd0806e141` | `manual_t6_prep` | Yes |
+| Manual rerun | airports | skipped_unchanged | `5e88283473ea` | `manual__2026-12-08T20:57:03+00:00` | Yes |
+
+Both sources also skipped in the scheduled run. Staging, Mart and
+`quality_checks` succeeded in the manual rerun and the scheduled run.
+
+**Warehouse verification:** Raw flights, Staging passenger entries, Fact passenger
+entries and the sum of route-month `passenger_entries` each returned **5,001**.
+Fact had 5,001 distinct `record_id` values. These measures count passenger entries.
+The metadata query returned `date_key` as the partition field and
+`dep_airport_key`, `arr_airport_key`, `passenger_key` at clustering positions
+1, 2 and 3. The SQL specifies yearly partitions.
+
+**Failure test performed:** In an Airflow-container Python process, the first
+threshold was set to `-1..-1` in memory. The shared warehouse was queried
+read-only. The check logged `FAIL` at 5,001, the other ten passed, and the function
+raised `ValueError: 1 data-quality check(s) failed: ['raw.flights row count is plausible']`.
+The temporary threshold disappeared with the process. The DAG declares
+`retries=0` for this task. An isolated cloud deployment was unavailable, so the
+Airflow task failure, absence of a retry, failed DAG state and recovery run
+remain pending there. No additional shared-cloud run was started for this review.
 
 ## 1. Configure a clean environment
 
@@ -55,15 +135,26 @@ In Airflow Grid, verify all nine tasks succeed and inspect the `quality_checks` 
 Run the following queries in BigQuery with the pipeline project selected and the configured job location.
 
 ```sql
-SELECT source, run_id, status, row_count, file_uri, loaded_at
-FROM raw.load_log
-ORDER BY loaded_at DESC
-LIMIT 20;
+-- Choose the run IDs under review. Compute the previous load before filtering.
+WITH history AS (
+  SELECT *,
+    LAST_VALUE(IF(status = 'loaded', STRUCT(run_id, sha256), NULL) IGNORE NULLS)
+      OVER (PARTITION BY source ORDER BY loaded_at
+            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_load
+  FROM raw.load_log
+)
+SELECT source, run_id, status, sha256, prior_load.run_id AS prior_load_run_id,
+       prior_load.sha256 AS prior_sha256, sha256 = prior_load.sha256 AS same_hash
+FROM history
+WHERE run_id IN ('manual__2026-12-08T20:57:03+00:00',
+                 'manual__2026-12-08T21:04:54.243750+00:00')
+ORDER BY loaded_at, source;
 
 SELECT
   (SELECT COUNT(*) FROM raw.flights) AS raw_flights,
   (SELECT COUNT(*) FROM staging.flight_passengers) AS staging_passenger_entries,
   (SELECT COUNT(*) FROM mart.fact_passenger_leg) AS fact_passenger_entries,
+  (SELECT COUNT(DISTINCT record_id) FROM mart.fact_passenger_leg) AS distinct_fact_records,
   (SELECT SUM(passenger_entries) FROM mart.agg_route_month) AS aggregated_passenger_entries;
 
 SELECT column_name, is_partitioning_column, clustering_ordinal_position
@@ -83,7 +174,25 @@ Expect matching passenger-entry counts and partitioning on `date_key` with clust
 
 ## 4. Submit and prepare for the defence
 
+Before starting a new acceptance run, agree the maintenance window with Aleks and
+confirm that the shared deployment has one writer. From the clean checkout, record
+`git rev-parse HEAD` and compare the mounted source and SQL to that commit. Use an
+explicit run ID so the expected commit can be matched to Airflow and BigQuery.
+For example, after checking the container uses this checkout and enabling the DAG:
+
+```bash
+test -z "$(git status --porcelain)" &&
+  docker compose exec airflow airflow dags trigger flights_pipeline_gcp \
+    --run-id "acceptance__$(git rev-parse HEAD)__$(date -u +%Y%m%dT%H%M%SZ)"
+docker compose exec airflow airflow dags list-runs -d flights_pipeline_gcp
+```
+
+Have the other team member follow the README from a fresh clone. Record the tested
+commit and run results. If the submission commit only adds these notes, verify the
+diff against the tested commit lists only `docs/final-review.md`. Rerun affected
+checks if the pipeline or configuration changes.
+
 - Reproduce the exact candidate from a clean checkout and verify repository access for instructors and assigned peer teams.
-- Submit one document in ILIAS with the team number, both names, repository URL and assessed commit hash or release tag by **10 December 2026, 20:00 Europe/Zurich**.
+- Submit one document in ILIAS with Team 12, Aleksandrs Unterkirhers and Johan Yong-Bin Roth, the [GitHub repository URL](https://github.com/LittleBigFatFish/deng_project) and the assessed full commit hash or release tag by **10 December 2026, 20:00 Europe/Zurich**.
 - Prepare for the 10-minute question-only defence. Both team members should be able to trace the entire DAG, explain why the load is full and hash-based, distinguish passenger entries from flight legs, justify physical design, and diagnose a failed run using the logs.
 - Submit the two final peer reviews by **31 December 2026**. Use `DENG_HS26_Final_Review_TeamXX_of_TeamYY.docx` with two-digit team numbers and evidence from a clean execution.
