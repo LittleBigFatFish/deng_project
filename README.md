@@ -3,8 +3,12 @@
 End-to-end batch data pipeline over the released Epstein flight logs (1995–2015).
 Team: **Aleksandrs Unterkirhers** & **Johan Yong-Bin Roth** · Data Engineering, HSLU, HS26
 
-> **Status: Midterm (Architecture v0.2)** Fully local pipeline: Airflow + PostgreSQL in Docker Compose.
-> Cloud (Terraform → GCS + BigQuery) follows for the final.
+The final Cloud DAG runs in Docker Compose and writes to GCS and BigQuery.
+The PostgreSQL DAG is available for local development and midterm reproduction.
+
+- [Final architecture and warehouse design](#3-final-architecture)
+- [Cloud setup, verification and submission](docs/final-review.md)
+- [Local setup and verification](#5-local-setup--run)
 
 ---
 
@@ -42,7 +46,72 @@ inferences about individuals, unnamed passengers stay anonymous.
 | Same tail number, different aircraft | `N908JE` = Gulfstream *and* Boeing 727 | aircraft key = tail + model |
 | Transcribed from handwriting | typos in codes (`TPQF` instead of `TQPF`) | alias table, documented in SQL |
 
-## 3. Architecture v0.2
+## 3. Final architecture
+
+```mermaid
+flowchart LR
+    F["flights.json"] --> E
+    A["airports.csv"] --> E
+    E["Airflow: extract each source"] --> G[("GCS: originals and flights NDJSON")]
+    G --> V["Validate each original"]
+    V --> L["Load each source from GCS"]
+    L --> R[("BigQuery raw and load log")]
+    R --> S[("BigQuery staging")]
+    S --> M[("BigQuery mart")]
+    M --> Q["BigQuery quality checks"]
+    M --> U["Research analysts: SQL"]
+    T["Terraform"] -. provisions .-> G
+    T -. provisions .-> R
+    T -. provisions .-> S
+    T -. provisions .-> M
+    P[("PostgreSQL: Airflow metadata")] -.-> E
+```
+
+`flights_pipeline_gcp` runs weekly on Sundays at 00:00 UTC after it is enabled.
+Both source loads must succeed before staging starts. Airflow allows one active run of this
+DAG at a time, retries ingestion and transformation tasks up to three times with backoff,
+and fails the run when the final quality task raises an error.
+PostgreSQL still stores Airflow metadata. The cloud extract keeps each HTTP response in
+memory and writes it directly to GCS. BigQuery reads load-ready data from the bucket.
+
+| Version | Design and rationale |
+|---|---|
+| v0.1, pitch | Proposed a batch pipeline and analytical output for flight records. The local landing and warehouse were planned as the first implementation. |
+| v0.2, midterm | Implemented Airflow, local landing, PostgreSQL and a star schema. Source profiling informed the airport alias lookup and the distinction between passenger records and flight legs. |
+| Final | Terraform provisions a regional GCS lake and BigQuery datasets. The cloud DAG preserves original files in GCS, prepares NDJSON for flight loads, skips unchanged raw reloads by hash and builds BigQuery staging and mart tables. |
+
+The historic flights source and small reference file fit full refreshes. A changed source is
+loaded into a scratch table before replacing its raw table. Airflow records load and skip
+status in `raw.load_log`. The airport reference refreshes weekly. BigQuery transformations
+rebuild tables in SQL order.
+
+The BigQuery mart uses the [same grains as the local model](#data-model-grain-of-every-mart-table).
+The fact table is partitioned by flight year for time-window filters. Yearly partitions
+avoid many sparsely populated daily partitions. It is clustered by departure airport,
+arrival airport and passenger for route filters and passenger lookups. The small monthly
+aggregate is clustered by route and has no partitioning.
+
+For example, a researcher can compare the busiest routes per month in 2010–2015.
+`flight_legs` counts distinct leg keys within each route-month, while
+`passenger_entries` counts source rows.
+
+```sql
+SELECT
+  r.year_month,
+  r.dep_airport_key,
+  dep.airport_name AS departure,
+  r.arr_airport_key,
+  arr.airport_name AS arrival,
+  r.flight_legs,
+  r.passenger_entries
+FROM mart.agg_route_month AS r
+LEFT JOIN mart.dim_airport AS dep ON dep.airport_key = r.dep_airport_key
+LEFT JOIN mart.dim_airport AS arr ON arr.airport_key = r.arr_airport_key
+WHERE r.year_month BETWEEN '2010-01' AND '2015-12'
+ORDER BY r.year_month, r.flight_legs DESC, r.dep_airport_key, r.arr_airport_key;
+```
+
+### Midterm architecture v0.2
 
 ![Architecture v0.2](docs/architecture_v0.2.png)
 
@@ -81,7 +150,7 @@ inferences about individuals, unnamed passengers stay anonymous.
     └── mart/                 # star schema + aggregate
 ```
 
-## 5. Setup & run
+## 5. Local setup & run
 
 **Prerequisites:** Docker with Compose v2 (Docker Desktop, OrbStack, or Docker Engine), ~3 GB free disk,
 ports `8080` and `5432` free (otherwise change them in `.env`). Internet access to GitHub and ourairports.
@@ -107,7 +176,7 @@ docker compose down        # stop, keep data
 docker compose down -v     # stop and delete all data (fresh start)
 ```
 
-## 6. Verification
+## 6. Local verification
 
 **1 — All tasks green.** UI → `flights_pipeline` → *Grid*: 9 tasks, all *success*. Or:
 ```bash
@@ -210,6 +279,10 @@ Row count plausible · every raw record reaches the fact table · no duplicate k
 dates within 1990–2020 · ≥ 99 % of airport codes resolved · referential integrity fact → dim_airport ·
 every row has an aircraft · aggregate sums match the fact table.
 
+The cloud DAG runs the same rules via `pipeline/bq.py` and adds staging record-ID
+uniqueness and fact leg-key completeness. Logs report the measured value and accepted
+range for each rule. Any failure fails the quality task.
+
 ## 8. Known limitations
 - **3 airport codes stay unresolved** (`W47`, `ZORRO`, `SBGK` — private strips or invalid codes; 17 of 10,002 references). They keep `NULL` airport keys and no distance.
 - **Passenger identity is a name string.** Spelling variants of the same person count as different passengers; unnamed people (`Female (1)`) are not linked across flights — on purpose.
@@ -218,11 +291,15 @@ every row has an aircraft · aggregate sums match the fact table.
 - **Backfills reload the current source version**, not historic snapshots (sources are not versioned).
 - **`airflow standalone`** runs scheduler, web server and triggerer in one container — fine for local development, not for production.
 - **Secondary source:** transcribed from handwriting; no licence is stated on the GitHub repository.
-- **Local only** for the midterm. Terraform, GCS and BigQuery follow for the final.
+- **Cloud refresh consistency.** BigQuery replaces one table at a time. A partial run can leave tables
+  from different runs until recovery. Run one scheduler per cloud deployment.
+- **Cloud landing retention.** A re-extraction for the same logical date can overwrite that date's files.
+- **Runtime deployment.** The final pipeline uses a locally hosted Compose scheduler and cloud storage
+  and compute. Scheduled runs require that scheduler and its cloud credentials to be available.
 
 ## 9. Project plan
 | Week | Milestone | Status |
 |---|---|---|
 | W3 | Pitch: README, use case, Architecture v0.1 | ✅ |
 | W6/7 | Local pipeline: ingestion → Postgres, Airflow, Docker Compose, transformations — Architecture v0.2 | ✅ |
-| W13/14 | Terraform (GCS bucket + BigQuery dataset), cloud ingestion, BigQuery models with partitioning/clustering, final architecture | ⏳ |
+| W13/14 | Terraform (GCS bucket + BigQuery dataset), cloud ingestion, BigQuery models with partitioning/clustering, final architecture | Implemented, cloud acceptance pending |
