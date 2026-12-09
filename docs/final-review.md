@@ -8,6 +8,64 @@
 | `docs: document cloud pipeline acceptance and submission` | Follow the setup and verification below and record results for the exact commit tested. |
 | `docs: describe the final cloud architecture and warehouse` | Compare the diagram, table grains and physical design with the code and verification queries. |
 
+## Clean GitHub clone acceptance on 9 December 2026 (Europe/Zurich)
+
+The clean checkout at `/tmp/deng-final-Wdxcdo` tested
+`f0c04f3058a743af06a6c590534258fea0806b59`, verified at GitHub's
+`refs/heads/final/cloud-delivery`. GitHub reported public visibility. The previous
+candidate `70ebb56f6726d89c4a0c7eb743bf9794b0483552` differs from this checkout
+only in this review document, so the earlier hash-rerun evidence still applies.
+
+The old local `deng` Compose project owned both host ports (5432 and 8080). Its
+Airflow database showed zero queued or running runs before the project was stopped
+with `docker compose -p deng stop`. Its volumes were retained. The clone then used
+the documented port defaults under `deng-acceptance`. PostgreSQL became healthy,
+`airflow-init` exited 0, and the Airflow HTTP health endpoint reported a healthy
+metadata database and scheduler. SHA-256 checks matched all tracked DAG, pipeline
+and BigQuery SQL files against the container's read-only mounts. Airflow reported
+zero import errors, listed `flights_pipeline_gcp`, and passed all nine unit tests.
+
+The weekly run `scheduled__2026-11-29T00:00:00+00:00` and initial manual run
+`acceptance__f0c04f3058a743af06a6c590534258fea0806b59__20261208T234257Z`
+failed in the clone. The task logs report that the runtime could not see
+`/opt/airflow/secrets/sa.json`. The mounted `secrets/` directory was mode
+`0700` and could not be traversed by the container process. Traversal was
+enabled on that directory inside the private temporary clone. The clone itself
+retained mode `0700`, and the key contents were unchanged. A read-only GCS
+credential preflight then passed. This setup failure is separate from the
+intentional quality-check failure test.
+
+The subsequent manual run
+`acceptance__f0c04f3058a743af06a6c590534258fea0806b59__20261209T002915Z`
+succeeded. Its logical time was `2026-12-09T00:29:17+00:00` and it finished
+at `00:29:47.713587 UTC`. All nine task instances succeeded. The quality log
+contained eleven `PASS` entries for the rules listed below, with 5,001 raw
+flight records, 99.83% airport resolution and zero violations for the other nine checks.
+
+Extraction logs identified three GCS objects, which were verified by reading
+their metadata. `raw.load_log` matched the full Airflow run ID for both sources.
+
+| Source | Verified GCS objects (relative to `gs://deng-hs26-team12-lake/`) | BigQuery load status | SHA-256 prefix | Previous successful load with equal hash |
+|---|---|---|---|---|
+| airports | `landing/airports/2026-12-09/airports.csv` (12,778,106 bytes) | `skipped_unchanged` | `5e88283473ea` | `manual__2026-12-08T20:57:03+00:00` |
+| flights | `landing/flights/2026-12-09/flights.json` (1,334,325 bytes), `raw/flights/2026-12-09/flights.ndjson` (2,848,718 bytes) | `skipped_unchanged` | `10fd0806e141` | `manual_t6_prep` |
+
+BigQuery returned 5,001 for Raw, Staging, Fact and the sum of
+`passenger_entries`. Fact had 5,001 distinct `record_id` values. Metadata
+confirmed partitioning on `date_key` and clustering by `dep_airport_key`,
+`arr_airport_key` and `passenger_key` in that order.
+
+No separate cloud targets were available for the intentional Airflow
+quality failure and recovery test. The process-local `ValueError` evidence below
+remains applicable. The credential failure and successful subsequent run above
+exercise recovery from a setup problem.
+
+The README links to the Terraform setup and cloud verification here. Terraform
+defines a regional GCS bucket and the BigQuery `raw`, `staging` and `mart`
+datasets, along with the runtime service account and scoped IAM grants. This
+acceptance reused the team deployment in `europe-west6`. Terraform provisioning
+from scratch was not exercised.
+
 ## Evidence recorded on 8 December 2026
 
 **Candidate before this evidence update:** `70ebb56f6726d89c4a0c7eb743bf9794b0483552`
@@ -116,10 +174,11 @@ If a runtime credential has yet to be configured and your project allows key cre
 docker compose up -d
 docker compose ps
 docker compose exec airflow airflow dags list-import-errors
+docker compose exec -T airflow sh -c 'test -f /opt/airflow/secrets/sa.json && test -r /opt/airflow/secrets/sa.json'
 docker compose exec airflow python -m unittest discover -s tests -v
 ```
 
-Expected: Airflow becomes healthy, there are no DAG import errors, and the tests finish with `OK`. On a fresh deployment, `flights_pipeline_gcp` starts paused.
+Expected: Airflow becomes healthy, there are no DAG import errors, the credential readability check exits 0, and the tests finish with `OK`. If the credential exists on the host but this check fails, verify traversal permissions on the mounted `secrets/` directory for the Airflow process. On a fresh deployment, `flights_pipeline_gcp` starts paused.
 
 ## 2. Verify the cloud run
 
