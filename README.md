@@ -7,8 +7,9 @@ The final Cloud DAG runs in Docker Compose and writes to GCS and BigQuery.
 The PostgreSQL DAG is available for local development and midterm reproduction.
 
 - [Final architecture and warehouse design](#3-final-architecture)
-- [Cloud setup, verification and submission](docs/final-review.md)
-- [Local setup and verification](#5-local-setup--run)
+- [Cloud setup (GCP + Terraform)](#5a-cloud-setup-final-pipeline) · [Cloud verification](#6a-cloud-verification)
+- [Local setup and verification](#5b-local-setup-postgresql-pipeline)
+- [Security, costs and teardown](#security-costs-and-teardown)
 
 ---
 
@@ -74,11 +75,20 @@ and fails the run when the final quality task raises an error.
 PostgreSQL still stores Airflow metadata. The cloud extract keeps each HTTP response in
 memory and writes it directly to GCS. BigQuery reads load-ready data from the bucket.
 
+### Code map v1.0
+
+![Code map v1.0](docs/code_map_v1.0.png)
+
+*Which module calls which, for both DAGs (generated from this repository with
+[gitdiagram.com](https://gitdiagram.com/littlebigfatfish/deng_project)). The Mermaid diagram above
+is the authoritative data flow: the dashed "serves tables" edge from BigQuery to PostgreSQL in the
+generated picture is not a real connection. The two warehouses are filled independently.*
+
 | Version | Design and rationale |
 |---|---|
 | v0.1, pitch | Proposed a batch pipeline and analytical output for flight records. The local landing and warehouse were planned as the first implementation. |
 | v0.2, midterm | Implemented Airflow, local landing, PostgreSQL and a star schema. Source profiling informed the airport alias lookup and the distinction between passenger records and flight legs. |
-| Final | Terraform provisions a regional GCS lake and BigQuery datasets. The cloud DAG preserves original files in GCS, prepares NDJSON for flight loads, skips unchanged raw reloads by hash and builds BigQuery staging and mart tables. |
+| v1.0, final | Terraform provisions a regional GCS lake and BigQuery datasets. The cloud DAG preserves original files in GCS, prepares NDJSON for flight loads, skips unchanged raw reloads by hash and builds BigQuery staging and mart tables. |
 
 The historic flights source and small reference file fit full refreshes. A changed source is
 loaded into a scratch table before replacing its raw table. Airflow records load and skip
@@ -128,6 +138,20 @@ ORDER BY r.year_month, r.flight_legs DESC, r.dep_airport_key, r.arr_airport_key;
 | Airport join on IATA code | Lookup over IATA / ICAO / ident / GPS / FAA local codes + manual alias table | Profiling showed the logs mix code systems, IATA alone matched far too few rows. |
 | `dim_person` | `dim_passenger` with key 0 = unknown | Name renamed for clarity, missing names need their own member so the fact table has no NULL keys. |
 | `dim_aircraft` keyed by tail number | keyed by tail number + model | The same tail number was used for different aircraft. |
+
+### What changed since v0.2 (and why)
+
+| v0.2 (midterm) | v1.0 (final) | Why |
+|---|---|---|
+| Landing zone = Docker volume | GCS bucket `landing/<source>/<run_date>/`, written **directly from memory** (no local file) | Durable, shareable storage that does not depend on one laptop. The exact original file is still kept per run date. |
+| Warehouse = PostgreSQL | BigQuery datasets `raw`, `staging`, `mart` (PostgreSQL DAG kept for local development) | Managed, serverless warehouse. Analysts query it without access to our machine. |
+| Schemas created by `initdb/01_init.sh` on first Postgres start | Terraform: bucket, 3 datasets, service account, IAM, APIs | Reproducible, reviewable, removable with one command. |
+| Postgres `COPY` of the JSON rows | Flights converted to NDJSON under `raw/flights/<run_date>/` | BigQuery cannot load the `{"headers", "rows"}` JSON shape. The original stays untouched in `landing/`. |
+| One transaction per raw load | Scratch table → `CREATE OR REPLACE TABLE … AS SELECT` → `load_log` row last | BigQuery has no multi-statement transaction across load jobs. Replacing a table is atomic, so the old data stays until the new data is complete. |
+| DB user/password from `.env` | Service account `deng-pipeline` with least-privilege roles, key in gitignored `secrets/` | Separate, revocable identity for the pipeline. |
+| No physical design | Fact partitioned by year, clustered by route + passenger. Aggregate clustered by route | Matches the main filters (time window, route, passenger). See below. |
+| 9 quality checks | 11 checks (+ staging record-id uniqueness, + leg-key completeness) | Catch problems one layer earlier. |
+| No unit tests | `tests/` (stdlib `unittest`) for the NDJSON conversion and validation | These are the two places where our own code reshapes source data. |
 
 ## 4. Repository structure
 
