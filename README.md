@@ -75,15 +75,6 @@ and fails the run when the final quality task raises an error.
 PostgreSQL still stores Airflow metadata. The cloud extract keeps each HTTP response in
 memory and writes it directly to GCS. BigQuery reads load-ready data from the bucket.
 
-### Code map v1.0
-
-![Code map v1.0](docs/code_map_v1.0.png)
-
-*Which module calls which, for both DAGs (generated from this repository with
-[gitdiagram.com](https://gitdiagram.com/littlebigfatfish/deng_project)). The Mermaid diagram above
-is the authoritative data flow: the dashed "serves tables" edge from BigQuery to PostgreSQL in the
-generated picture is not a real connection. The two warehouses are filled independently.*
-
 | Version | Design and rationale |
 |---|---|
 | v0.1, pitch | Proposed a batch pipeline and analytical output for flight records. The local landing and warehouse were planned as the first implementation. |
@@ -121,6 +112,15 @@ WHERE r.year_month BETWEEN '2010-01' AND '2015-12'
 ORDER BY r.year_month, r.flight_legs DESC, r.dep_airport_key, r.arr_airport_key;
 ```
 
+### Code map v1.0
+
+![Code map v1.0](docs/code_map_v1.0.png)
+
+*Which module calls which, for both DAGs (generated from this repository with
+[gitdiagram.com](https://gitdiagram.com/littlebigfatfish/deng_project)). The Mermaid diagram above
+is the authoritative data flow: the dashed "serves tables" edge from BigQuery to PostgreSQL in the
+generated picture is not a real connection. The two warehouses are filled independently.*
+
 ### Midterm architecture v0.2
 
 ![Architecture v0.2](docs/architecture_v0.2.png)
@@ -156,22 +156,30 @@ ORDER BY r.year_month, r.flight_legs DESC, r.dep_airport_key, r.arr_airport_key;
 ## 4. Repository structure
 
 ```
-├── docs/                     # architecture diagram (PNG + Mermaid source)
+├── docs/                     # v0.2 architecture (PNG + Mermaid), v1.0 code map, acceptance evidence
+├── terraform/                # GCS bucket, BigQuery datasets, service account + IAM (see terraform/README.md)
 ├── docker-compose.yml        # postgres, airflow-init, airflow on network "deng"
-├── .env.example              # all settings/credentials (copy to .env)
+├── .env.example              # all settings (copy to .env), GCP project + bucket for the cloud DAG
+├── secrets/                  # service-account key sa.json (gitignored, created in setup step 4)
 ├── initdb/01_init.sh         # first Postgres start: airflow DB + raw/staging/mart schemas
-├── dags/flights_pipeline.py  # the Airflow DAG (schedule, dependencies, retries)
+├── dags/
+│   ├── flights_pipeline_gcp.py  # FINAL: cloud DAG, GCS + BigQuery (paused until you unpause it)
+│   └── flights_pipeline.py      # local DAG, PostgreSQL (v0.2)
 ├── pipeline/                 # modular ingestion & processing code (plain Python)
 │   ├── config.py             #   source URLs + expectations (columns, row ranges)
-│   ├── extract.py            #   download -> landing zone, SHA-256
-│   ├── validate.py           #   schema + row-count check before loading
-│   ├── load_raw.py           #   full load into raw.*, one transaction, load_log
-│   ├── transform.py          #   runs sql/<layer>/*.sql in one transaction
-│   ├── quality.py            #   data-quality checks on the result
-│   └── db.py                 #   Postgres connection from env variables
-└── sql/
-    ├── staging/              # cleaning, typing, airport resolution
-    └── mart/                 # star schema + aggregate
+│   ├── gcs.py                #   cloud: download into memory -> GCS, NDJSON conversion, SHA-256
+│   ├── bq.py                 #   cloud: raw loads, load_log, runs sql_bq/, 11 quality checks
+│   ├── validate.py           #   schema + row-count check before loading (shared by both DAGs)
+│   ├── extract.py            #   local: download -> landing volume, SHA-256
+│   ├── load_raw.py           #   local: full load into raw.*, one transaction, load_log
+│   ├── transform.py          #   local: runs sql/<layer>/*.sql in one transaction
+│   ├── quality.py            #   local: data-quality checks on the result
+│   └── db.py                 #   local: Postgres connection from env variables
+├── sql_bq/                   # BigQuery SQL (staging + mart, partitioning/clustering)
+├── sql/                      # PostgreSQL SQL
+│   ├── staging/              #   cleaning, typing, airport resolution
+│   └── mart/                 #   star schema + aggregate
+└── tests/                    # unit tests (stdlib unittest), run inside the Airflow container
 ```
 
 ## 5. Setup & run
@@ -429,6 +437,36 @@ The cloud DAG runs the same rules via `pipeline/bq.py` and adds staging record-I
 uniqueness and fact leg-key completeness. Logs report the measured value and accepted
 range for each rule. Any failure fails the quality task.
 
+### Security, costs and teardown
+
+**Security**
+- **Own identity for the pipeline.** Airflow authenticates as the service account `deng-pipeline`,
+  not as a person. Its roles are scoped as tightly as BigQuery allows:
+  `storage.objectAdmin` on the lake bucket only, `bigquery.dataEditor` on the three datasets only,
+  `bigquery.jobUser` on the project (runs jobs, grants no data access by itself). Details in
+  [`terraform/README.md`](terraform/README.md).
+- **The key never enters Git or Terraform state.** It is created with `gcloud` instead of Terraform
+  because Terraform would store it in plain text in `terraform.tfstate`. `secrets/`, `.env`,
+  `terraform.tfvars` and `*.tfstate` are gitignored. The key is mounted read-only into the container.
+- **The bucket cannot become public.** `public_access_prevention = enforced` and uniform bucket-level
+  access (IAM only, no per-object ACLs).
+- **Nothing project-specific is hardcoded.** Project, bucket and region come from `terraform.tfvars`
+  and `.env`. BigQuery values such as the run ID and the SHA-256 are passed as query parameters, not
+  formatted into SQL.
+
+**Costs.** One run moves ~17 MB into GCS and scans a few MB in BigQuery. Storage and queries stay far
+inside the BigQuery free tier (10 GB storage, 1 TB queries per month), and GCS storage costs
+fractions of a cent per month. A weekly schedule adds ~17 MB of landing files per week.
+
+**Teardown** (removes everything this project created in your GCP project):
+```bash
+docker compose down -v                    # stop Airflow + Postgres, delete local volumes
+terraform -chdir=terraform destroy        # bucket incl. files, datasets incl. tables, service account, IAM
+rm secrets/sa.json                        # the key is invalid once the service account is gone
+```
+The APIs enabled by Terraform stay enabled (`disable_on_destroy = false`) so that `destroy` never
+breaks other resources in a shared project. They cost nothing when unused.
+
 ## 8. Known limitations
 - **3 airport codes stay unresolved** (`W47`, `ZORRO`, `SBGK` — private strips or invalid codes; 17 of 10,002 references). They keep `NULL` airport keys and no distance.
 - **Passenger identity is a name string.** Spelling variants of the same person count as different passengers; unnamed people (`Female (1)`) are not linked across flights — on purpose.
@@ -442,10 +480,20 @@ range for each rule. Any failure fails the quality task.
 - **Cloud landing retention.** A re-extraction for the same logical date can overwrite that date's files.
 - **Runtime deployment.** The final pipeline uses a locally hosted Compose scheduler and cloud storage
   and compute. Scheduled runs require that scheduler and its cloud credentials to be available.
+- **Long-lived key file.** The service-account key is a file that does not expire. In production we would
+  run Airflow inside GCP (e.g. Cloud Composer) and use Workload Identity, so no key file exists at all.
+- **Partitioning is designed, not needed yet.** At 5,001 rows (< 1 MB) BigQuery scans the whole table
+  in any case and every partition is far below the size where pruning pays off. The design targets the
+  query pattern (time windows, routes) and would matter if more flight records were added.
+- **Hash skip is based on the source file.** A raw load is skipped when the downloaded file's SHA-256
+  is unchanged. If we change the conversion code (e.g. NDJSON mapping), the raw table is only rebuilt
+  after deleting it or its last `load_log` entry.
+- **Local defaults are for development.** Airflow `admin` / `admin` and the Postgres port are exposed on
+  all host interfaces. Change the passwords in `.env` on shared machines.
 
 ## 9. Project plan
 | Week | Milestone | Status |
 |---|---|---|
 | W3 | Pitch: README, use case, Architecture v0.1 | ✅ |
 | W6/7 | Local pipeline: ingestion → Postgres, Airflow, Docker Compose, transformations — Architecture v0.2 | ✅ |
-| W13/14 | Terraform (GCS bucket + BigQuery dataset), cloud ingestion, BigQuery models with partitioning/clustering, final architecture | Implemented, cloud acceptance pending |
+| W13/14 | Terraform (GCS bucket + BigQuery datasets), cloud ingestion, BigQuery models with partitioning/clustering, final architecture — v1.0 | ✅ (acceptance evidence: [`docs/final-review.md`](docs/final-review.md)) |
