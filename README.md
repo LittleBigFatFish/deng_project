@@ -174,10 +174,66 @@ ORDER BY r.year_month, r.flight_legs DESC, r.dep_airport_key, r.arr_airport_key;
     └── mart/                 # star schema + aggregate
 ```
 
-## 5. Local setup & run
+## 5. Setup & run
 
-**Prerequisites:** Docker with Compose v2 (Docker Desktop, OrbStack, or Docker Engine), ~3 GB free disk,
+**Prerequisites (both pipelines):** Docker with Compose v2 (Docker Desktop, OrbStack, or Docker Engine), ~3 GB free disk,
 ports `8080` and `5432` free (otherwise change them in `.env`). Internet access to GitHub and ourairports.
+
+### 5a. Cloud setup (final pipeline)
+
+**Additionally:** a Google Cloud project with billing enabled, on which your account can enable APIs
+and create service accounts (e.g. *Owner*). [gcloud CLI](https://cloud.google.com/sdk/docs/install)
+and [Terraform](https://developer.hashicorp.com/terraform/install) ≥ 1.5. Expected cost: a few cents
+at most (see [costs](#security-costs-and-teardown)).
+
+```bash
+# 1. Clone
+git clone https://github.com/LittleBigFatFish/deng_project.git
+cd deng_project
+
+# 2. Log in to Google Cloud (Terraform uses the second login)
+gcloud auth login
+gcloud auth application-default login
+
+# 3. Create the infrastructure: bucket, datasets raw/staging/mart, service account, IAM
+cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+#    edit terraform/terraform.tfvars: your project id and a globally unique bucket name
+terraform -chdir=terraform init
+terraform -chdir=terraform apply          # review the plan, type "yes"
+
+# 4. Create the service-account key in secrets/ (gitignored, never committed)
+mkdir -p secrets
+eval "$(terraform -chdir=terraform output -raw create_key_command)"
+
+# 5. Configure Airflow
+cp .env.example .env
+#    edit .env: GCP_PROJECT_ID = your project id, GCS_BUCKET = terraform output bucket_name
+
+# 6. Start Airflow
+docker compose up -d                      # first start pulls images (~1-2 min)
+docker compose ps                         # wait until airflow shows "(healthy)"
+
+# 7. Run the cloud DAG (it is created paused on purpose)
+docker compose exec airflow airflow dags unpause flights_pipeline_gcp
+docker compose exec airflow airflow dags trigger flights_pipeline_gcp
+```
+
+The run takes about 1 minute. Follow it at http://localhost:8080 → `flights_pipeline_gcp` → *Grid*
+(login `admin` / `admin` from `.env`), then continue with [cloud verification](#6a-cloud-verification).
+
+> **Linux only:** the Airflow container runs as UID 50000 and must be able to read the key.
+> `gcloud` creates it as `0600`, owned by you, so the task logs say the key file is missing.
+> Fix: `chmod 755 secrets && chmod 644 secrets/sa.json`. Docker Desktop and OrbStack on macOS and
+> Windows map file ownership, so no change is needed there.
+
+**Unit tests** (NDJSON conversion and file validation, run inside the Airflow container):
+```bash
+docker compose exec airflow python -m unittest discover -s tests -v    # 9 tests, OK
+```
+
+### 5b. Local setup (PostgreSQL pipeline)
+
+No Google Cloud account is needed. This is the v0.2 pipeline, kept for local development.
 
 ```bash
 git clone https://github.com/LittleBigFatFish/deng_project.git
@@ -200,7 +256,73 @@ docker compose down        # stop, keep data
 docker compose down -v     # stop and delete all data (fresh start)
 ```
 
-## 6. Local verification
+## 6. Verification
+
+### 6a. Cloud verification
+
+Unpausing starts a run for the latest weekly interval and the manual trigger queues a second run
+(`max_active_runs=1`), so step 7 already gives you a first load **and** a rerun.
+
+**1 — All tasks green.** UI → `flights_pipeline_gcp` → *Grid*: 9 tasks, all *success*, for both runs.
+```bash
+docker compose exec airflow airflow dags list-runs -d flights_pipeline_gcp
+```
+
+**2 — Quality checks.** UI → task `quality_checks` → *Logs*: 11 lines `PASS ...`, each with the
+measured value and the accepted range, e.g. `PASS airport resolution rate >= 99 % of code references 99.83 [99..100]`.
+
+**3 — Files in the lake.**
+```bash
+gcloud storage ls --recursive gs://<your-bucket>/
+```
+Per run date: `landing/airports/<date>/airports.csv`, `landing/flights/<date>/flights.json`
+(the exact originals) and `raw/flights/<date>/flights.ndjson` (the load-ready conversion).
+
+**4 — Data in BigQuery.** Run in the [BigQuery console](https://console.cloud.google.com/bigquery) or with
+`bq --project_id=<your-project> query --use_legacy_sql=false '<query>'`. Unqualified dataset names
+(`raw.`, `mart.`) resolve to your project.
+
+```sql
+-- row counts per layer: same numbers as the PostgreSQL pipeline
+SELECT 'raw.flights' AS tbl, COUNT(*) AS n FROM raw.flights
+UNION ALL SELECT 'raw.airports', COUNT(*) FROM raw.airports
+UNION ALL SELECT 'staging.flight_passengers', COUNT(*) FROM staging.flight_passengers
+UNION ALL SELECT 'mart.fact_passenger_leg', COUNT(*) FROM mart.fact_passenger_leg
+UNION ALL SELECT 'distinct flight legs', COUNT(DISTINCT leg_key) FROM mart.fact_passenger_leg;
+```
+Expected: `raw.flights` 5001 · `raw.airports` ~86,500 · staging 5001 · fact 5001 · flight legs 1491.
+
+```sql
+-- use-case query: most frequent routes
+SELECT d.airport_name AS departure, a.airport_name AS arrival, SUM(r.flight_legs) AS legs
+FROM mart.agg_route_month r
+JOIN mart.dim_airport d ON d.airport_key = r.dep_airport_key
+JOIN mart.dim_airport a ON a.airport_key = r.arr_airport_key
+GROUP BY 1, 2 ORDER BY legs DESC LIMIT 5;
+```
+Expected top route: Palm Beach (*President Donald J. Trump International Airport*) → Teterboro, 141 legs.
+
+```sql
+-- idempotency: the second run skipped both loads (same SHA-256 as the last successful load)
+SELECT source, run_id, status, row_count, loaded_at FROM raw.load_log ORDER BY loaded_at;
+
+-- physical design: 21 yearly partitions (1995..2015) with 5001 rows in total
+SELECT partition_id, total_rows
+FROM mart.INFORMATION_SCHEMA.PARTITIONS
+WHERE table_name = 'fact_passenger_leg' ORDER BY partition_id;
+
+-- clustering columns: fact = dep, arr, passenger; aggregate = dep, arr
+SELECT table_name, column_name, clustering_ordinal_position
+FROM mart.INFORMATION_SCHEMA.COLUMNS
+WHERE clustering_ordinal_position IS NOT NULL
+ORDER BY table_name, clustering_ordinal_position;
+```
+
+**5 — Same result as the local pipeline.** If you also ran [5b](#5b-local-setup-postgresql-pipeline),
+the row-count and top-route queries return identical numbers in PostgreSQL ([6b](#6b-local-verification))
+and BigQuery. The BigQuery SQL in `sql_bq/` is a translation of `sql/` with the same grains and rules.
+
+### 6b. Local verification
 
 **1 — All tasks green.** UI → `flights_pipeline` → *Grid*: 9 tasks, all *success*. Or:
 ```bash
