@@ -88,7 +88,7 @@ Queried on 10 December 2026 (queries in [README 6a](../README.md#6a-cloud-verifi
 | distinct `record_id` in the fact table | 5,001 |
 | sum of `passenger_entries` in `agg_route_month` | 5,001 |
 | distinct flight legs (`leg_key`) | 1,491 |
-| `raw.airports` | 86,499 |
+| `raw.airports` | 86,499 (86,505 after the airport reload on 10 Dec, section 6) |
 | top route | Palm Beach → Teterboro, 141 legs |
 | fact partitions | 21 (yearly, 1995 … 2015), 5,001 rows in total |
 | clustering | fact: `dep_airport_key`, `arr_airport_key`, `passenger_key` · aggregate: `dep_airport_key`, `arr_airport_key` |
@@ -106,7 +106,26 @@ conversion now writes `null` for empty values (covered by a unit test).
 |---|---|---|
 | Missing credentials (setup error) | clean-clone run, section 1 | the tasks failed, nothing was loaded and the existing tables stayed untouched. The run after the fix succeeded. |
 | Failed quality rule | in a Python process inside the Airflow container, the row-count range was set to an impossible value in memory and `run_checks()` was called against the warehouse (read-only) | logged `FAIL` with the measured value 5001, the other 10 rules passed, raised `ValueError: 1 data-quality check(s) failed` |
-| Failed quality task inside a DAG run | not tested on the shared deployment | `quality_checks` has `retries=0`, so a raised error fails the task and the run immediately |
+| Failed quality task inside a DAG run | 10 Dec, see below | `quality_checks` failed after **one** attempt (no retry), the run was marked `failed`, all upstream tasks succeeded |
+
+**Quality failure as a real DAG run (10 December 2026, 12:30–12:32 UTC).** On Aleks's Airflow:
+
+1. `scheduled__2026-11-29T00:00:00+00:00`: normal run, **success** (9/9 tasks, 34 s). Flights were
+   skipped, airports were **loaded** because OurAirports had published a new file since 8 December
+   (86,499 → 86,505 rows). All fact counts stayed the same.
+2. The row-count range in `pipeline/bq.py` was changed to an impossible `6000..6000` (not committed),
+   then run `dq_failure_test` was triggered. Loads were skipped (unchanged hashes), staging and mart
+   rebuilt, and `quality_checks` logged:
+   ```text
+   FAIL raw.flights row count is plausible                      value=5001 (allowed 6000..6000)
+   PASS ... (the other 10 rules)
+   ValueError: 1 data-quality check(s) failed: ['raw.flights row count is plausible']
+   Marking task as FAILED. ... task_id=quality_checks, run_id=dq_failure_test
+   ```
+   Only `attempt=1.log` exists: no retry. The DAG run state became `failed`.
+3. The range was restored (`git checkout pipeline/bq.py`) and only the failed task was cleared
+   (`airflow tasks clear -t '^quality_checks$' …`). Airflow ran `attempt=2`, which logged 11 × `PASS`,
+   and the run `dq_failure_test` changed to **success**.
 
 **Recovering from a failed run:** read the failed task's log in Airflow, fix the cause, then
 *Clear* the failed task. Airflow reruns it and everything downstream. Every task replaces its
@@ -116,4 +135,3 @@ output (raw tables after the hash check, staging and mart with `CREATE OR REPLAC
 
 - `terraform apply` into a **new, empty** project. It was applied once to the team project, and a second
   `apply` reported no changes. It was not repeated from scratch.
-- The failed quality task as a real DAG run (section 6).
