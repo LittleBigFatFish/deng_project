@@ -151,7 +151,7 @@ generated picture is not a real connection. The two warehouses are filled indepe
 | DB user/password from `.env` | Service account `deng-pipeline` with least-privilege roles, key in gitignored `secrets/` | Separate, revocable identity for the pipeline. |
 | No physical design | Fact partitioned by year, clustered by route + passenger. Aggregate clustered by route | Matches the main filters (time window, route, passenger). See below. |
 | 9 quality checks | 11 checks (+ staging record-id uniqueness, + leg-key completeness) | Catch problems one layer earlier. |
-| No unit tests | `tests/` (stdlib `unittest`) for the NDJSON conversion and validation | These are the two places where our own code reshapes source data. |
+| No unit tests | `tests/` (stdlib `unittest`) for the NDJSON conversion and validation | These are the two places where our own Python code parses source data. |
 
 ## 4. Repository structure
 
@@ -386,28 +386,31 @@ In the UI, any single task can be rerun with *Clear*; downstream tasks rerun aut
 
 ## 7. Design decisions
 
+The decisions apply to both DAGs. Where the cloud DAG implements one differently, it is marked **cloud**.
+
 ### Ingestion: full load, weekly, fail loud
 - **Full instead of incremental load.** `flights.json` is a closed historic dataset: there are no new rows to pick up incrementally. `airports.csv` has no reliable "last changed" field. Both files are small (seconds to load), so a full reload is the simplest correct option.
 - **Weekly schedule.** The flight logs never change, the airport reference changes rarely (code renames). Weekly keeps the reference fresh at negligible cost. A daily schedule would only produce "skipped_unchanged" entries.
 - **Idempotent.** Each raw load runs `DROP/CREATE + COPY + log entry` in **one transaction**: either the new data is fully there, or the old data is untouched. If the file's SHA-256 equals the last successful load, the reload is skipped. Staging and mart tables are rebuilt from scratch in one transaction per layer. Running the DAG twice gives the same result.
+  **Cloud:** BigQuery load jobs cannot join a transaction. The file is loaded into a scratch table first, then `CREATE OR REPLACE TABLE raw.<source> AS SELECT …` swaps it in atomically, and the `load_log` row is written last. A failed load therefore leaves the old table untouched. The skip additionally requires the raw table to exist. Staging and mart use `CREATE OR REPLACE` per table.
 - **Failure behaviour.**
   - Network/HTTP errors → task fails → **3 retries with exponential back-off**.
-  - Downloads are written to a `.part` file and renamed only when complete.
+  - Downloads are written to a `.part` file and renamed only when complete. **Cloud:** the response is held in memory and uploaded to GCS only after the download finished.
   - **Validation before loading:** required columns present, row count within expected range (flights 4,500–6,000; airports 70,000–150,000). A truncated or changed file fails here and never replaces good data.
   - `quality_checks` has **no retries**: a failed check is a data problem, not a transient error.
   - `max_active_runs=1`, because all runs rebuild the same tables.
 - **Backfills.** `catchup=False`, so starting the stack does not create dozens of past runs. Past intervals can be run explicitly with `airflow dags backfill`, each run stores its download under its own run date. *Limitation:* the sources only offer their current version, so a backfill re-loads today's file: it does not recreate historic snapshots.
 
-### Storage layers (PostgreSQL schemas)
-| Layer | Content | Why |
-|---|---|---|
-| `landing` (volume) | downloaded files per run date | exact input of each run, re-loadable without network |
-| `raw` | source 1:1, all columns `TEXT`, + `_run_id`, `_loaded_at`, `load_log` | a bad value can never break the load, typing happens later |
-| `staging` | typed, cleaned, airports resolved | one place for all cleaning rules |
-| `mart` | star schema + aggregate | what users query |
+### Storage layers
+| Layer | Local (PostgreSQL) | Cloud | Why |
+|---|---|---|---|
+| `landing` | Docker volume | GCS `landing/<source>/<date>/` (+ `raw/flights/<date>/*.ndjson`) | exact input of each run, re-loadable without network |
+| `raw` | schema, all columns `TEXT` | dataset, all columns `STRING` | source 1:1 + `_run_id`, `_loaded_at`, `load_log`: a bad value can never break the load, typing happens later |
+| `staging` | schema | dataset | typed, cleaned, airports resolved: one place for all cleaning rules |
+| `mart` | schema | dataset, fact partitioned + clustered | star schema + aggregate: what users query |
 
 ### Transformations (and how they support the use case)
-| Transformation | Where | Supports |
+| Transformation | Where (`sql/` and `sql_bq/`) | Supports |
 |---|---|---|
 | Normalise codes (trim, upper), resolve to reference airport via IATA/ICAO/FAA/alias | `staging/03`, `staging/04` | routes need readable names, countries and coordinates, without the PBI alias 26 % of code references would be lost |
 | Type columns (date, int, boolean), placeholder names → NULL | `staging/04` | correct time-based analysis and counts |
@@ -428,7 +431,7 @@ In the UI, any single task can be rerun with *Clear*; downstream tasks rerun aut
 
 Count flights with `COUNT(DISTINCT leg_key)`, passenger entries with `COUNT(*)`.
 
-### Data-quality checks (`pipeline/quality.py`)
+### Data-quality checks (`pipeline/quality.py`, `pipeline/bq.py`)
 Row count plausible · every raw record reaches the fact table · no duplicate keys · no missing dates ·
 dates within 1990–2020 · ≥ 99 % of airport codes resolved · referential integrity fact → dim_airport ·
 every row has an aircraft · aggregate sums match the fact table.
@@ -482,7 +485,7 @@ breaks other resources in a shared project. They cost nothing when unused.
   and compute. Scheduled runs require that scheduler and its cloud credentials to be available.
 - **Long-lived key file.** The service-account key is a file that does not expire. In production we would
   run Airflow inside GCP (e.g. Cloud Composer) and use Workload Identity, so no key file exists at all.
-- **Partitioning is designed, not needed yet.** At 5,001 rows (< 1 MB) BigQuery scans the whole table
+- **Partitioning is designed, not needed yet.** At 5,001 rows BigQuery scans the whole table
   in any case and every partition is far below the size where pruning pays off. The design targets the
   query pattern (time windows, routes) and would matter if more flight records were added.
 - **Hash skip is based on the source file.** A raw load is skipped when the downloaded file's SHA-256
@@ -496,4 +499,4 @@ breaks other resources in a shared project. They cost nothing when unused.
 |---|---|---|
 | W3 | Pitch: README, use case, Architecture v0.1 | ✅ |
 | W6/7 | Local pipeline: ingestion → Postgres, Airflow, Docker Compose, transformations — Architecture v0.2 | ✅ |
-| W13/14 | Terraform (GCS bucket + BigQuery datasets), cloud ingestion, BigQuery models with partitioning/clustering, final architecture — v1.0 | ✅ (acceptance evidence: [`docs/final-review.md`](docs/final-review.md)) |
+| W13/14 | Terraform (GCS bucket + BigQuery datasets), cloud ingestion, BigQuery models with partitioning/clustering, final architecture — v1.0 | ✅ (acceptance evidence: [`docs/acceptance.md`](docs/acceptance.md)) |
