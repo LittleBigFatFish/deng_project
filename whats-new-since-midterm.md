@@ -49,10 +49,37 @@ The local PostgreSQL DAG still exists for development.
   write `raw.load_log` row **last**. Failure = old table untouched.
 - **Skip** if SHA-256 equals last `loaded` entry **and** the table exists → `skipped_unchanged`.
 
-## 4. Transformations (`sql_bq/`)
-- Same SQL as `sql/`, translated to BigQuery (`QUALIFY`, `GENERATE_DATE_ARRAY`, `ARRAY_TO_STRING`…).
-- Same grains, same rules. Proven: **identical results** to Postgres (5001 rows, 1491 legs,
-  identical `leg_key` hashes, top route Palm Beach → Teterboro 141).
+## 4. Transformations: SQL → cloud (`sql_bq/`)
+**The SQL logic barely changed. The hard part was making BigQuery produce exactly the same results.**
+Cleaning, airport resolution and star schema are the same. The work was in three places:
+
+**a) Translating the dialect (most files, but easy).** All 10 files in `sql/` translated 1:1:
+
+| PostgreSQL | BigQuery |
+|---|---|
+| `DROP TABLE` + `CREATE TABLE` | `CREATE OR REPLACE TABLE` |
+| `DISTINCT ON (...)` | `QUALIFY ROW_NUMBER() OVER (...) = 1` |
+| `generate_series(dates)` | `UNNEST(GENERATE_DATE_ARRAY(...))` |
+| `EXTRACT(ISODOW ...)` | `FORMAT_DATE('%u', ...)` |
+| `RADIANS(x)` | `x * ACOS(-1) / 180` (no `RADIANS` function) |
+| `CONCAT_WS` | `ARRAY_TO_STRING` |
+
+**b) Identical results (the hardest part).** Small differences change numbers without any error:
+- `leg_key` = hash of date, aircraft, route, flight number. Postgres `CONCAT_WS` silently skips
+  missing values. The obvious BigQuery version would treat them differently → different hashes →
+  different number of flights. `ARRAY_TO_STRING` skips missing values the same way → all 1,491
+  hashes identical.
+- Empty vs. missing: 118 flight numbers arrived in BigQuery as `''` instead of `NULL`. Fixed in the
+  NDJSON conversion (empty → `null`), covered by a unit test.
+- Proof: both warehouses compared on 19 measures, all matched (5001 rows, 1491 legs, identical
+  `leg_key` hashes, top route Palm Beach → Teterboro 141).
+
+**c) Genuinely new (beyond SQL).**
+- No transaction across load jobs → scratch table + atomic swap (section 3).
+- Partitioning and clustering: didn't exist in Postgres → `PARTITION BY` / `CLUSTER BY` (section 5).
+
+**One sentence for the defence:** "We translated the SQL one-to-one. The real work was making BigQuery
+produce exactly the same results as PostgreSQL, proven by identical row counts and identical leg-key hashes."
 
 ## 5. Partitioning & clustering
 - `fact_passenger_leg`: partitioned by **year** (`DATE_TRUNC(date_key, YEAR)`) → 21 partitions
